@@ -1,0 +1,316 @@
+# Plan: `enginetoo-web` — OneLibrary → Engine DJ converter in Chrome
+
+Status: deferred / not yet implemented
+Reference implementation: `/home/dellf/work/enginetoo` (synced with EngineX `origin/main` `cb209e6b3`, v5.4.0.5-r7 at commit `f2f6113`)
+
+## 1. Goal and scope
+
+Create a static, browser-only TypeScript app that converts a Rekordbox USB/SD export into an Engine DJ library on the same selected drive.
+
+**In scope**
+- **OneLibrary only**: `PIONEER/rekordbox/exportLibrary.db` or `exportOneLibrary.db`
+  - Plain SQLite
+  - SQLCipher4-encrypted export
+- Runs locally in **Chrome/Edge desktop** using the File System Access API.
+- Can be hosted as a static site over HTTPS or run from `localhost`.
+- Reads and writes only the folder selected by the user; no uploads or backend processing.
+- Rebuilds only:
+  - `Engine Library/Database2`
+  - `Engine Library/Artwork`
+- Leaves `PIONEER/` and all audio files untouched.
+- Uses the updated `enginetoo` implementation as the behavioral reference.
+
+**Out of scope**
+- `export.pdb` / Device Library support.
+- Firefox and Safari write support.
+- Engine → OneLibrary conversion.
+- Cue write-back / live sync.
+- Server-side conversion.
+
+---
+
+## 2. Architecture
+
+### Static app
+- TypeScript + Vite, plain HTML/CSS UI.
+- No frontend framework required.
+- Build output is a static folder deployable to any HTTPS host or served locally.
+- All processing runs in the browser, primarily inside a Web Worker.
+- No server calls, analytics, or external runtime dependencies.
+
+### Browser filesystem layer
+Create an abstract `DriveFS` interface so the converter core does not depend directly on browser APIs:
+
+- `list(path)`
+- `readFile(path)`
+- `writeFile(path, bytes)`
+- `mkdir(path)`
+- `remove(path)`
+- `exists(path)`
+- `move/rename` where supported
+
+Two implementations:
+1. **File System Access API** adapter for real local drive folders:
+   - `showDirectoryPicker({ mode: "readwrite" })`
+   - Build a relative-path index of the selected drive.
+   - Resolve Rekordbox paths case-insensitively when needed for FAT/exFAT drives.
+   - Reject absolute paths and `..` path traversal.
+2. **In-memory / OPFS adapter** for tests and staging.
+
+### Temporary build area
+- Build the Engine database and generated files in a local browser temporary area (prefer OPFS, with in-memory fallback).
+- Use the drive only during the final publish phase.
+- SQLite database work happens in a Worker via `sql.js`:
+  - Load decrypted OneLibrary into SQLite/WASM.
+  - Create and populate a fresh Engine `m.db` using the Engine schema and insert rules.
+  - Run `PRAGMA integrity_check` and validation queries.
+  - Export the final `m.db` bytes.
+
+### SQLCipher4 decryption
+Port the exact behavior from:
+- `pkg/rekordbox/sqlcipher.go`
+- `pkg/rekordbox/sqlcipher_keys.go`
+- `pkg/rekordbox/sqlite.go`
+
+Implementation:
+- Detect plaintext SQLite vs SQLCipher4 by header.
+- Run key derivation and page decryption in the Worker.
+- Use WebCrypto where practical for PBKDF2/HMAC/AES, with a fast pure-JS implementation such as `@noble/hashes` + `@noble/ciphers` if per-page WebCrypto overhead is too high.
+- Verify against the existing fixtures:
+  - `pkg/rekordbox/testdata/sqlcipher4_onelibrary.db`
+  - `pkg/rekordbox/testdata/sqlcipher4_onelibrary_decrypted.db`
+
+### Conversion core
+Port only the OneLibrary → Engine path, using these as reference:
+
+| Go reference | Browser module |
+|---|---|
+| `pkg/rbconvert/source.go`, `convert.go` | conversion orchestration |
+| `pkg/rbconvert/view.go` | track dedupe/playlist model |
+| `pkg/rbconvert/build.go` | Engine row/playlist/performance builder |
+| `pkg/rbconvert/publish.go` | publish behavior |
+| `pkg/rekordbox/analysis.go`, `anlz_write.go` | ANLZ parsing/reading |
+| `pkg/rekordbox/library.go` | track/playlist metadata mapping |
+| `internal/audioheader`, `pkg/compat/audio*.go` | audio metadata parsing |
+| `pkg/offsetengine` | tempo/offset decisions |
+| `pkg/enginedb/schema.sql`, `library.go`, `performance.go`, `artwork.go`, `rgb_overview.go`, `trackbuild.go` | Engine DB schema and binary formats |
+
+Port only what is needed for OneLibrary output; do not port Traktor, PDB, Pro DJ Link, mount watchers, or write-back logic.
+
+---
+
+## 3. User flow
+
+1. User opens the static app in Chrome/Edge over HTTPS or localhost.
+2. App checks support for:
+   - File System Access API
+   - Web Workers
+   - WASM
+   - optional OPFS
+3. User clicks **Select drive folder**.
+4. App scans for:
+   - `PIONEER/rekordbox/exportLibrary.db`
+   - `PIONEER/rekordbox/exportOneLibrary.db`
+5. App displays:
+   - detected source file
+   - whether it is plaintext or SQLCipher4
+   - track/playlist counts where available
+   - warning that only `Engine Library/Database2` and `Engine Library/Artwork` will be replaced
+6. User confirms **Convert**.
+7. Worker shows progress:
+   - reading OneLibrary
+   - decrypting if needed
+   - parsing tracks/playlists
+   - reading ANLZ/audio/artwork
+   - building Engine DB
+   - generating overview/artwork files
+   - integrity check
+   - staging and publishing
+8. User can cancel before publishing.
+9. App shows final summary:
+   - tracks
+   - playlists
+   - degraded tracks
+   - artwork count
+   - overview count
+   - published paths
+10. User safely ejects the drive.
+
+If OneLibrary is missing, show a clear error and do not write anything. Do not support `export.pdb` in this app.
+
+---
+
+## 4. Project structure
+
+```text
+enginetoo-web/
+  index.html
+  package.json
+  vite.config.ts
+  public/
+  src/
+    main.ts
+    ui/
+      app.ts
+      progress.ts
+      errors.ts
+    workers/
+      convert.worker.ts
+    fs/
+      types.ts
+      access.ts
+      memory.ts
+      opfs.ts
+      paths.ts
+    rekordbox/
+      onelibrary.ts
+      sqlcipher4.ts
+      anlz.ts
+      paths.ts
+    audio/
+      headers.ts
+      tags.ts
+    engine/
+      schema.ts
+      builder.ts
+      performance.ts
+      overview.ts
+      artwork.ts
+      qcompress.ts
+    offset/
+      resolve.ts
+      timeline.ts
+    convert/
+      convert.ts
+      plan.ts
+      publish.ts
+      types.ts
+    test/
+  tests/
+    unit/
+    browser/
+  fixtures/
+```
+
+Keep conversion logic separate from UI and browser filesystem access so it can run in both browser and test environments.
+
+---
+
+## 5. Safety and publishing rules
+
+1. Never write under `PIONEER/`.
+2. Never modify audio files.
+3. Never delete anything until all output files are built and validated locally.
+4. Validate `m.db` with `PRAGMA integrity_check` before publishing.
+5. Stage output on the drive before replacing existing directories:
+   - `Engine Library/.enginetoo-staging-<id>/Database2`
+   - `Engine Library/.enginetoo-staging-<id>/Artwork`
+6. Replace only:
+   - `Engine Library/Database2`
+   - `Engine Library/Artwork`
+7. Prefer rename/move swap if the browser/API supports it:
+   - move existing directories to a temporary backup name
+   - move staged directories into place
+   - remove backups
+   - restore backup if the swap fails
+8. If atomic directory move is unavailable, fall back to deleting the two target directories and copying the verified staged files into place, with an explicit error if interrupted and staged files kept for recovery.
+9. Clean up only temporary files/directories created by this app.
+10. On startup, optionally report and clean stale `.enginetoo-staging-*` folders under `Engine Library/`.
+
+---
+
+## 6. Implementation milestones
+
+### Milestone 1 — Skeleton and filesystem access
+- Create Vite TypeScript app.
+- Add browser capability checks.
+- Implement drive picker and recursive relative-path index.
+- Implement `DriveFS` interface and in-memory test adapter.
+- Add static build and local serving instructions.
+- **Done when:** app can select a folder, list files, read a file, and write a test file.
+
+### Milestone 2 — Plain OneLibrary reader
+- Locate OneLibrary export files.
+- Open plain SQLite export with `sql.js` in the Worker.
+- Read track, playlist, cue, and metadata tables into a normalized model.
+- Show preview counts and source details.
+- **Done when:** a plaintext test export can be scanned and summarized.
+
+### Milestone 3 — SQLCipher4 decryption
+- Port key derivation and page decryption from Go.
+- Detect encryption automatically.
+- Validate against existing encrypted/decrypted fixtures and `integrity_check`.
+- Benchmark on a large export in a Worker.
+- **Done when:** encrypted OneLibrary fixture decrypts byte/semantically correctly and produces the same read model.
+
+### Milestone 4 — Engine DB generation
+- Port Engine schema and required builder logic.
+- Create `m.db` with tracks and playlists/folders.
+- Match schema version, IDs, list linking, and triggers.
+- Validate with `PRAGMA integrity_check`.
+- Compare generated DB contents against the Go `enginetoo` output on fixtures.
+- **Done when:** Engine DJ accepts a generated test library containing tracks and playlists.
+
+### Milestone 5 — Audio, ANLZ, cues, beatgrid, waveforms, artwork
+- Port audio header parsing needed for metadata and offsets.
+- Port ANLZ parsing for cues, loops, beatgrid, and waveform data.
+- Port performance encoding, qCompress, overview generation, and artwork naming/extraction.
+- Degrade cleanly when a track file or analysis file is missing; count degraded tracks and continue.
+- **Done when:** generated library matches Go reference behavior for fixtures and real OneLibrary exports.
+
+### Milestone 6 — Publish flow and recovery
+- Implement local staging, integrity validation, and replacement of only `Database2` and `Artwork`.
+- Ensure old Engine DB is fully removed/recreated.
+- Ensure `PIONEER/` and audio hashes/mtimes are unchanged.
+- Add failure recovery and clear error reporting.
+- **Done when:** fixture and real-drive tests show only the two target directories changed.
+
+### Milestone 7 — UI and hardening
+- Add progress log, cancellation, warnings, and result summary.
+- Handle large libraries without freezing the UI.
+- Enforce memory limits and release buffers.
+- Add clear unsupported-browser messaging.
+- Add CSP and ensure zero network requests during conversion.
+- **Done when:** full conversion is usable from a hosted static site and from localhost.
+
+### Milestone 8 — Test matrix and release
+- Unit tests:
+  - SQLCipher4 vectors
+  - path normalization/case-insensitive resolution
+  - ANLZ parsing
+  - qCompress round-trip
+  - Engine schema/playlist triggers
+  - performance blob comparison against Go output
+- Browser tests with Playwright/Chromium using an in-memory or OPFS-backed fake drive.
+- Golden parity tests: Go `enginetoo` vs browser converter on the same fixtures.
+- Manual real-drive acceptance:
+  - Rekordbox/OneLibrary USB export on macOS and Windows Chrome
+  - Encrypted and plaintext libraries
+  - Existing Engine library replaced correctly
+  - Engine DJ loads tracks, playlists, cues, loops, beatgrid, waveforms, artwork
+  - Rekordbox/CDJ still reads `PIONEER/` normally
+- Publish README with:
+  - local development/serve instructions
+  - static hosting instructions
+  - Chrome-only limitation
+  - secure-context requirement
+  - safety boundaries and recovery notes
+
+---
+
+## 7. Key decisions
+
+- **Pure TypeScript/JS**, not Go-WASM, to match the requested JS converter and simplify UI/filesystem integration.
+- **Chrome/Edge desktop first** because full folder write access relies on the File System Access API.
+- **Static hosting only**; conversion always happens locally in the browser.
+- **OneLibrary only** for the first version; PDB is intentionally omitted.
+- **Worker-based processing** to keep the UI responsive and isolate SQLite/WASM/crypto work.
+- **Go `enginetoo` remains the reference implementation** for parity testing and binary format compatibility.
+
+## 8. Main risks
+
+- File System Access API behavior differs around nested directory moves and permissions.
+- Large libraries can hit memory limits with in-memory SQLite and waveform processing.
+- SQLCipher4 decryption performance in JavaScript must be benchmarked.
+- Exact Engine/Rekordbox binary compatibility requires fixture and real-deck validation.
+- Safari/Firefox cannot be supported for direct drive writes in the MVP; a future fallback could export a downloadable zip.
