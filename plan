@@ -1,4 +1,4 @@
-# Plan: `enginetoo-web` — OneLibrary → Engine DJ converter in Chrome
+# Plan: `enginetoo-web` — Device Library (PDB) → Engine DJ converter in Chrome
 
 Status: deferred / not yet implemented
 Reference implementation: `/home/dellf/work/enginetoo` (synced with EngineX `origin/main` `cb209e6b3`, v5.4.0.5-r7 at commit `f2f6113`)
@@ -8,9 +8,10 @@ Reference implementation: `/home/dellf/work/enginetoo` (synced with EngineX `ori
 Create a static, browser-only TypeScript app that converts a Rekordbox USB/SD export into an Engine DJ library on the same selected drive.
 
 **In scope**
-- **OneLibrary only**: `PIONEER/rekordbox/exportLibrary.db` or `exportOneLibrary.db`
-  - Plain SQLite
-  - SQLCipher4-encrypted export
+- **Device Library only**: `PIONEER/rekordbox/export.pdb` (binary DeviceSQL PDB).
+  - Rekordbox 7.3.0 and later can keep both OneLibrary and Device Library exports
+    on the same drive in sync, so plain PDB is a safe source when present.
+  - No SQLCipher decryption, no source SQLite/WASM.
 - Runs locally in **Chrome/Edge desktop** using the File System Access API.
 - Can be hosted as a static site over HTTPS or run from `localhost`.
 - Reads and writes only the folder selected by the user; no uploads or backend processing.
@@ -21,9 +22,12 @@ Create a static, browser-only TypeScript app that converts a Rekordbox USB/SD ex
 - Uses the updated `enginetoo` implementation as the behavioral reference.
 
 **Out of scope**
-- `export.pdb` / Device Library support.
+- OneLibrary (`exportLibrary.db` / `exportOneLibrary.db`), including plain and
+  SQLCipher4-encrypted exports.
+- Drives that only contain a OneLibrary export and no `export.pdb` (show a clear
+  error; do not write anything).
 - Firefox and Safari write support.
-- Engine → OneLibrary conversion.
+- Engine → Rekordbox conversion.
 - Cue write-back / live sync.
 - Server-side conversion.
 
@@ -60,42 +64,42 @@ Two implementations:
 ### Temporary build area
 - Build the Engine database and generated files in a local browser temporary area (prefer OPFS, with in-memory fallback).
 - Use the drive only during the final publish phase.
-- SQLite database work happens in a Worker via `sql.js`:
-  - Load decrypted OneLibrary into SQLite/WASM.
-  - Create and populate a fresh Engine `m.db` using the Engine schema and insert rules.
+- Engine SQLite work happens in a Worker using OPFS-backed SQLite WASM
+  (official SQLite WASM with OPFS VFS, or `wa-sqlite`), not in-memory `sql.js`:
+  - Create and populate a fresh Engine `m.db` in OPFS using the Engine schema and insert rules.
+  - Insert tracks and blobs in bounded batches; do not hold the full library in JS memory.
   - Run `PRAGMA integrity_check` and validation queries.
-  - Export the final `m.db` bytes.
+  - Publish the validated `m.db` file from OPFS by streaming/copying, without loading it whole into JS memory.
+- If OPFS is unavailable, fall back to memory only with explicit size limits and a clear warning; large libraries require OPFS.
 
-### SQLCipher4 decryption
+### Device Library (PDB) parsing
 Port the exact behavior from:
-- `pkg/rekordbox/sqlcipher.go`
-- `pkg/rekordbox/sqlcipher_keys.go`
-- `pkg/rekordbox/sqlite.go`
+- `pkg/rekordbox/pdb.go` (`ParsePDB` / `ReadPDB`)
 
 Implementation:
-- Detect plaintext SQLite vs SQLCipher4 by header.
-- Run key derivation and page decryption in the Worker.
-- Use WebCrypto where practical for PBKDF2/HMAC/AES, with a fast pure-JS implementation such as `@noble/hashes` + `@noble/ciphers` if per-page WebCrypto overhead is too high.
-- Verify against the existing fixtures:
-  - `pkg/rekordbox/testdata/sqlcipher4_onelibrary.db`
-  - `pkg/rekordbox/testdata/sqlcipher4_onelibrary_decrypted.db`
+- Treat `export.pdb` as a binary DeviceSQL file, not SQLite.
+- Read pages through a random-access `ReaderAt` backed by `File.slice()`; never load the whole PDB into memory.
+- Keep memory proportional to metadata rather than the on-disk file size (deleted pages and unused space stay on disk).
+- Apply the same bounds checks as Go: page size, table count, max 512 MiB file size, short rows, and string offsets.
+- Verify against existing PDB fixtures and malformed-input tests.
 
 ### Conversion core
-Port only the OneLibrary → Engine path, using these as reference:
+Port only the Device Library → Engine path, using these as reference:
 
 | Go reference | Browser module |
 |---|---|
-| `pkg/rbconvert/source.go`, `convert.go` | conversion orchestration |
+| `pkg/rbconvert/source.go`, `convert.go` | conversion orchestration (PDB source only) |
 | `pkg/rbconvert/view.go` | track dedupe/playlist model |
 | `pkg/rbconvert/build.go` | Engine row/playlist/performance builder |
 | `pkg/rbconvert/publish.go` | publish behavior |
+| `pkg/rekordbox/pdb.go` | Device Library PDB parsing |
 | `pkg/rekordbox/analysis.go`, `anlz_write.go` | ANLZ parsing/reading |
 | `pkg/rekordbox/library.go` | track/playlist metadata mapping |
 | `internal/audioheader`, `pkg/compat/audio*.go` | audio metadata parsing |
 | `pkg/offsetengine` | tempo/offset decisions |
 | `pkg/enginedb/schema.sql`, `library.go`, `performance.go`, `artwork.go`, `rgb_overview.go`, `trackbuild.go` | Engine DB schema and binary formats |
 
-Port only what is needed for OneLibrary output; do not port Traktor, PDB, Pro DJ Link, mount watchers, or write-back logic.
+Port only what is needed for Device Library output; do not port OneLibrary/SQLCipher, Traktor, Pro DJ Link, mount watchers, or write-back logic.
 
 ---
 
@@ -109,17 +113,14 @@ Port only what is needed for OneLibrary output; do not port Traktor, PDB, Pro DJ
    - optional OPFS
 3. User clicks **Select drive folder**.
 4. App scans for:
-   - `PIONEER/rekordbox/exportLibrary.db`
-   - `PIONEER/rekordbox/exportOneLibrary.db`
+   - `PIONEER/rekordbox/export.pdb`
 5. App displays:
-   - detected source file
-   - whether it is plaintext or SQLCipher4
+   - detected source file (`Device Library / PDB`)
    - track/playlist counts where available
    - warning that only `Engine Library/Database2` and `Engine Library/Artwork` will be replaced
 6. User confirms **Convert**.
 7. Worker shows progress:
-   - reading OneLibrary
-   - decrypting if needed
+   - reading Device Library (PDB)
    - parsing tracks/playlists
    - reading ANLZ/audio/artwork
    - building Engine DB
@@ -136,7 +137,9 @@ Port only what is needed for OneLibrary output; do not port Traktor, PDB, Pro DJ
    - published paths
 10. User safely ejects the drive.
 
-If OneLibrary is missing, show a clear error and do not write anything. Do not support `export.pdb` in this app.
+If `export.pdb` is missing, show a clear error and do not write anything. If a
+OneLibrary export is present without `export.pdb`, explain that OneLibrary-only
+drives are not supported in this version.
 
 ---
 
@@ -163,14 +166,14 @@ enginetoo-web/
       opfs.ts
       paths.ts
     rekordbox/
-      onelibrary.ts
-      sqlcipher4.ts
+      pdb.ts
       anlz.ts
       paths.ts
     audio/
       headers.ts
       tags.ts
     engine/
+      database.ts
       schema.ts
       builder.ts
       performance.ts
@@ -229,63 +232,63 @@ Keep conversion logic separate from UI and browser filesystem access so it can r
 - Add static build and local serving instructions.
 - **Done when:** app can select a folder, list files, read a file, and write a test file.
 
-### Milestone 2 — Plain OneLibrary reader
-- Locate OneLibrary export files.
-- Open plain SQLite export with `sql.js` in the Worker.
-- Read track, playlist, cue, and metadata tables into a normalized model.
+### Milestone 2 — Device Library (PDB) reader
+- Locate `PIONEER/rekordbox/export.pdb`.
+- Parse PDB pages with random-access `File.slice()` reads in the Worker, without
+  loading the full file into memory.
+- Read track, playlist, cue, and metadata records into a normalized model.
 - Show preview counts and source details.
-- **Done when:** a plaintext test export can be scanned and summarized.
+- Handle malformed input with bounds checks and clear errors.
+- **Done when:** a test `export.pdb` can be scanned and summarized, and malformed
+  PDB fixtures fail safely.
 
-### Milestone 3 — SQLCipher4 decryption
-- Port key derivation and page decryption from Go.
-- Detect encryption automatically.
-- Validate against existing encrypted/decrypted fixtures and `integrity_check`.
-- Benchmark on a large export in a Worker.
-- **Done when:** encrypted OneLibrary fixture decrypts byte/semantically correctly and produces the same read model.
-
-### Milestone 4 — Engine DB generation
+### Milestone 3 — Engine DB generation
 - Port Engine schema and required builder logic.
-- Create `m.db` with tracks and playlists/folders.
+- Create `m.db` in OPFS-backed SQLite WASM with tracks and playlists/folders.
+- Insert in bounded batches; do not hold all rows or blobs in JS memory.
 - Match schema version, IDs, list linking, and triggers.
 - Validate with `PRAGMA integrity_check`.
 - Compare generated DB contents against the Go `enginetoo` output on fixtures.
-- **Done when:** Engine DJ accepts a generated test library containing tracks and playlists.
+- **Done when:** Engine DJ accepts a generated test library containing tracks and playlists, and a large synthetic library builds within a bounded memory budget.
 
-### Milestone 5 — Audio, ANLZ, cues, beatgrid, waveforms, artwork
+### Milestone 4 — Audio, ANLZ, cues, beatgrid, waveforms, artwork
 - Port audio header parsing needed for metadata and offsets.
 - Port ANLZ parsing for cues, loops, beatgrid, and waveform data.
 - Port performance encoding, qCompress, overview generation, and artwork naming/extraction.
+- Process one track at a time with bounded buffers and write results into OPFS/SQLite.
 - Degrade cleanly when a track file or analysis file is missing; count degraded tracks and continue.
-- **Done when:** generated library matches Go reference behavior for fixtures and real OneLibrary exports.
+- **Done when:** generated library matches Go reference behavior for fixtures and real Device Library exports.
 
-### Milestone 6 — Publish flow and recovery
+### Milestone 5 — Publish flow and recovery
 - Implement local staging, integrity validation, and replacement of only `Database2` and `Artwork`.
 - Ensure old Engine DB is fully removed/recreated.
 - Ensure `PIONEER/` and audio hashes/mtimes are unchanged.
 - Add failure recovery and clear error reporting.
 - **Done when:** fixture and real-drive tests show only the two target directories changed.
 
-### Milestone 7 — UI and hardening
+### Milestone 6 — UI and hardening
 - Add progress log, cancellation, warnings, and result summary.
 - Handle large libraries without freezing the UI.
-- Enforce memory limits and release buffers.
-- Add clear unsupported-browser messaging.
+- Enforce memory limits, stream PDB/output files, and release buffers promptly.
+- Add clear unsupported-browser and OneLibrary-only messaging.
 - Add CSP and ensure zero network requests during conversion.
 - **Done when:** full conversion is usable from a hosted static site and from localhost.
 
-### Milestone 8 — Test matrix and release
+### Milestone 7 — Test matrix and release
 - Unit tests:
-  - SQLCipher4 vectors
+  - PDB parsing and malformed-input fixtures
   - path normalization/case-insensitive resolution
   - ANLZ parsing
   - qCompress round-trip
   - Engine schema/playlist triggers
   - performance blob comparison against Go output
 - Browser tests with Playwright/Chromium using an in-memory or OPFS-backed fake drive.
-- Golden parity tests: Go `enginetoo` vs browser converter on the same fixtures.
+- Golden parity tests: Go `enginetoo --pdb` vs browser converter on the same fixtures.
+- Large-library memory test with a synthetic PDB and output DB.
 - Manual real-drive acceptance:
-  - Rekordbox/OneLibrary USB export on macOS and Windows Chrome
-  - Encrypted and plaintext libraries
+  - Rekordbox 7.3+ USB export with synchronized Device Library and OneLibrary on macOS and Windows Chrome
+  - Drive containing only `export.pdb`
+  - OneLibrary-only drive: fails clearly without writing
   - Existing Engine library replaced correctly
   - Engine DJ loads tracks, playlists, cues, loops, beatgrid, waveforms, artwork
   - Rekordbox/CDJ still reads `PIONEER/` normally
@@ -303,14 +306,18 @@ Keep conversion logic separate from UI and browser filesystem access so it can r
 - **Pure TypeScript/JS**, not Go-WASM, to match the requested JS converter and simplify UI/filesystem integration.
 - **Chrome/Edge desktop first** because full folder write access relies on the File System Access API.
 - **Static hosting only**; conversion always happens locally in the browser.
-- **OneLibrary only** for the first version; PDB is intentionally omitted.
-- **Worker-based processing** to keep the UI responsive and isolate SQLite/WASM/crypto work.
-- **Go `enginetoo` remains the reference implementation** for parity testing and binary format compatibility.
+- **Device Library only (`export.pdb`)** for the first version. Rekordbox 7.3.0+ can keep OneLibrary and PDB exports synchronized, so plain PDB is a safe bet when present; OneLibrary and SQLCipher are intentionally omitted.
+- **OPFS-backed SQLite WASM for `m.db`** to avoid in-memory database and export copies.
+- **Random-access, page-streaming PDB reader** so input memory does not scale with file size.
+- **Worker-based processing** to keep the UI responsive and isolate SQLite/WASM work.
+- **Go `enginetoo` remains the reference implementation** for parity testing (`--pdb` path) and binary format compatibility.
 
 ## 8. Main risks
 
 - File System Access API behavior differs around nested directory moves and permissions.
-- Large libraries can hit memory limits with in-memory SQLite and waveform processing.
-- SQLCipher4 decryption performance in JavaScript must be benchmarked.
+- Large libraries can hit memory limits in waveform processing and Engine DB generation; OPFS, batching, and streaming are required, not optional.
+- Drives with only a OneLibrary export are unsupported in this version; needs clear messaging and a possible later streaming decrypt-to-OPFS implementation.
+- PDB may not expose every field present in OneLibrary; field parity must be checked against Go on real synchronized exports.
+- Malformed PDB input needs strict bounds checking and fuzz/regression tests.
 - Exact Engine/Rekordbox binary compatibility requires fixture and real-deck validation.
 - Safari/Firefox cannot be supported for direct drive writes in the MVP; a future fallback could export a downloadable zip.
